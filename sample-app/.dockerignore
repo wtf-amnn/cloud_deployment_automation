@@ -1,0 +1,20 @@
+# Tests and dev dependencies
+tests/
+requirements-dev.txt
+.pytest_cache/
+
+# Python caches and local virtualenvs
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# Version control, docs, and local config
+.git/
+.gitignore
+README.md
+.env
+.env.*
+*.log
+*.md

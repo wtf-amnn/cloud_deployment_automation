@@ -1,0 +1,22 @@
+[project]
+name = "cloud-deploy-backend"
+version = "0.1.0"
+description = "Local-only FastAPI backend for the Cloud Deployment Automation Platform (no authentication)."
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi==0.168.3",
+    "uvicorn[standard]==0.58.0",
+    "sqlalchemy==2.1.10",
+    "alembic==1.20.1",
+    "httpx==0.29.0",
+    "boto3==1.45.5",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest==9.2.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

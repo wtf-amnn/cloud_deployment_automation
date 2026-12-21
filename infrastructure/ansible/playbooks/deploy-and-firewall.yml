@@ -1,0 +1,119 @@
+---
+# Configure a Linux guest VM for the Cloud Deployment Automation Platform:
+#   1. Install Docker Engine if absent
+#   2. Pull/run the sample app container with a restart policy
+#   3. Configure UFW host firewall (deny-by-default; allow app port & restricted SSH only)
+#
+# Usage (once a real Linux VM exists):
+#   ansible-playbook -i inventory.ini deploy-and-firewall.yml \
+#     -e "app_image=sample-app:<sha>" \
+#     -e "app_port=8080" \
+#     -e "ssh_admin_cidr=203.0.113.10/32"
+
+- name: Configure guest host, Docker app container, and UFW firewall
+  hosts: target_vms
+  become: true
+
+  vars:
+    app_container_name: sample-app
+    app_image: "sample-app:dev"
+    app_port: 8080
+    ssh_port: 22
+    ssh_admin_cidr: ""
+
+  pre_tasks:
+    - name: Fail if ssh_admin_cidr is unset or overly permissive
+      ansible.builtin.assert:
+        that:
+          - ssh_admin_cidr | length > 0
+          - ssh_admin_cidr != "0.0.0.0/0"
+          - ssh_admin_cidr != "::/0"
+        fail_msg: >-
+          ssh_admin_cidr must be set to a restricted management IP/CIDR
+          (never 0.0.0.0/0 or ::/0).
+
+  tasks:
+    - name: Update apt package cache
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Install prerequisite packages (curl, ufw)
+      ansible.builtin.apt:
+        name:
+          - ca-certificates
+          - curl
+          - ufw
+          - docker.io
+        state: present
+
+    - name: Ensure Docker service is running and enabled
+      ansible.builtin.systemd:
+        name: docker
+        state: started
+        enabled: true
+
+    - name: Set UFW default incoming policy to deny
+      community.general.ufw:
+        direction: incoming
+        default: deny
+
+    - name: Set UFW default outgoing policy to allow
+      community.general.ufw:
+        direction: outgoing
+        default: allow
+
+    - name: Allow SSH strictly from ssh_admin_cidr
+      community.general.ufw:
+        rule: allow
+        proto: tcp
+        port: "{{ ssh_port | string }}"
+        from_ip: "{{ ssh_admin_cidr }}"
+        comment: "CDA restricted SSH management"
+
+    - name: Allow application port inbound
+      community.general.ufw:
+        rule: allow
+        proto: tcp
+        port: "{{ app_port | string }}"
+        comment: "CDA sample-app HTTP"
+
+    - name: Enable UFW host firewall
+      community.general.ufw:
+        state: enabled
+
+    - name: Stop existing container if present
+      ansible.builtin.command:
+        cmd: "docker rm -f {{ app_container_name }}"
+      register: rm_result
+      failed_when: false
+      changed_when: rm_result.rc == 0
+
+    - name: Run sample app container with restart policy
+      ansible.builtin.command:
+        cmd: >-
+          docker run -d
+          --name {{ app_container_name }}
+          --restart unless-stopped
+          -p {{ app_port }}:8080
+          {{ app_image }}
+      changed_when: true
+
+    - name: Verify local /health endpoint inside guest
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ app_port }}/health"
+        status_code: 200
+      retries: 10
+      delay: 2
+      register: health_check
+      until: health_check.status == 200
+
+    - name: Capture active UFW status for verification
+      ansible.builtin.command:
+        cmd: ufw status numbered
+      register: ufw_status
+      changed_when: false
+
+    - name: Print UFW status
+      ansible.builtin.debug:
+        var: ufw_status.stdout_lines

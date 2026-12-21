@@ -1,0 +1,355 @@
+// Declarative, parameterized Jenkins pipeline for the Cloud Deployment Automation Platform.
+// Fixed and reviewed pipeline — never executes arbitrary shell, Terraform, or Ansible from the browser.
+
+pipeline {
+    agent any
+
+    options {
+        disableConcurrentBuilds()
+        timestamps()
+        buildDiscarder(logRotator(numToKeepStr: '20'))
+    }
+
+    parameters {
+        string(name: 'DEPLOYMENT_ID', defaultValue: '', description: 'UUID of the deployment record in FastAPI')
+        choice(name: 'DEPLOYMENT_TARGET', choices: ['private', 'aws'], description: 'Target infrastructure type')
+        choice(name: 'APPLICATION_EXPOSURE', choices: ['internal', 'public'], description: 'Network exposure mode')
+        string(name: 'SOURCE_REPOSITORY', defaultValue: '', description: 'Git repository URL to build')
+        string(name: 'SOURCE_REF', defaultValue: 'main', description: 'Git branch, tag, or commit SHA')
+        string(name: 'DOCKER_IMAGE', defaultValue: 'sample-app', description: 'Image repository name (tagged with short git SHA)')
+        booleanParam(name: 'APPROVAL_REQUIRED', defaultValue: true, description: 'Pause for manual approval before terraform apply')
+        booleanParam(name: 'DESTROY_MODE', defaultValue: false, description: 'Run terraform destroy instead of apply (requires separate confirmation)')
+        string(name: 'PRIVATE_VM_NAME', defaultValue: '', description: 'Private target VM name (private target)')
+        string(name: 'AWS_REGION', defaultValue: 'us-east-1', description: 'AWS region (aws target)')
+        string(name: 'AWS_INSTANCE_TYPE', defaultValue: 't3.micro', description: 'EC2 instance type (aws target, free-tier-eligible default)')
+        string(name: 'LAMBDA_FUNCTION_NAME', defaultValue: 'cda-deployment-notifier', description: 'AWS Lambda notifier function name (aws target)')
+        string(name: 'SSH_ADMIN_CIDR', defaultValue: '', description: 'Allowed /32 CIDR for SSH management access (never 0.0.0.0/0)')
+        string(name: 'SSH_PUBLIC_KEY', defaultValue: '', description: 'EC2 SSH public key material only (never paste a private key)')
+        string(name: 'CALLBACK_BASE_URL', defaultValue: 'http://host.docker.internal:8000', description: 'FastAPI callback base URL reachable from Jenkins')
+    }
+
+    environment {
+        TF_IN_AUTOMATION = 'true'
+        TF_DIR = "infrastructure/terraform/${params.DEPLOYMENT_TARGET}"
+        TF_STATE_PATH = "${env.JENKINS_HOME}/cda-tfstate/${params.DEPLOYMENT_TARGET}-${params.DEPLOYMENT_ID}.tfstate"
+        TF_PLAN_PATH = "${env.JENKINS_HOME}/cda-tfstate/${params.DEPLOYMENT_ID}.tfplan"
+        APP_PORT = '8080'
+        ANSIBLE_PLAYBOOK = "${params.DEPLOYMENT_TARGET == 'aws' ? 'infrastructure/ansible/playbooks/aws-deploy-and-firewall.yml' : 'infrastructure/ansible/playbooks/deploy-and-firewall.yml'}"
+    }
+
+    stages {
+        stage('Validate Parameters') {
+            steps {
+                script {
+                    if (!params.DEPLOYMENT_ID?.trim()) {
+                        error 'DEPLOYMENT_ID is required.'
+                    }
+                    if (!params.SOURCE_REPOSITORY?.trim()) {
+                        error 'SOURCE_REPOSITORY is required.'
+                    }
+                    if (params.SSH_ADMIN_CIDR == '0.0.0.0/0' || params.SSH_ADMIN_CIDR == '::/0') {
+                        error 'SSH_ADMIN_CIDR must never be 0.0.0.0/0 or ::/0.'
+                    }
+                    if (!params.DEPLOYMENT_ID.matches(/^[0-9a-fA-F-]+$/)) {
+                        error 'DEPLOYMENT_ID must be a valid UUID.'
+                    }
+                    reportStatus('planning', "Jenkins build #${env.BUILD_NUMBER} started (${env.BUILD_URL}) for target=${params.DEPLOYMENT_TARGET}.")
+                }
+            }
+        }
+
+        stage('Checkout Source') {
+            steps {
+                checkout scm
+                script {
+                    env.SHORT_SHA = sh(script: 'git rev-parse --short HEAD', returnStdout: true).trim()
+                    env.IMAGE_TAG = "${params.DOCKER_IMAGE}:${env.SHORT_SHA}"
+                    echo "Using image tag: ${env.IMAGE_TAG}"
+                }
+            }
+        }
+
+        stage('Test Sample App') {
+            when {
+                expression { return !params.DESTROY_MODE }
+            }
+            steps {
+                sh '''
+                    set -eu
+                    if command -v python3 >/dev/null 2>&1; then
+                        python3 -m venv .venv-ci
+                        .venv-ci/bin/pip install -q -r sample-app/requirements-dev.txt
+                        .venv-ci/bin/pytest sample-app/tests -v
+                        rm -rf .venv-ci
+                    else
+                        echo "python3 not installed in agent; skipping local pytest stage."
+                    fi
+                '''
+            }
+        }
+
+        stage('Build Docker Image') {
+            when {
+                expression { return !params.DESTROY_MODE }
+            }
+            steps {
+                sh '''
+                    set -eu
+                    if command -v docker >/dev/null 2>&1; then
+                        docker build --build-arg BUILD_SHA="${SHORT_SHA}" -t "${IMAGE_TAG}" sample-app/
+                    else
+                        echo "docker CLI not available inside this Jenkins agent; skipping image build."
+                    fi
+                '''
+            }
+        }
+
+        stage('Terraform Validate & Plan') {
+            steps {
+                dir("${env.TF_DIR}") {
+                    sh '''
+                        set -eu
+                        terraform fmt -check
+                        terraform init -backend=false
+                        terraform validate
+                    '''
+                    script {
+                        if (params.DEPLOYMENT_TARGET == 'aws') {
+                            if (!params.SSH_ADMIN_CIDR?.trim()) {
+                                error 'SSH_ADMIN_CIDR is required for AWS deployments (use your /32 IP, never 0.0.0.0/0).'
+                            }
+                            if (!params.SSH_PUBLIC_KEY?.trim() && !params.DESTROY_MODE) {
+                                error 'SSH_PUBLIC_KEY (public key material only) is required for AWS deployments.'
+                            }
+                            if (params.SSH_PUBLIC_KEY?.contains('PRIVATE KEY')) {
+                                error 'SSH_PUBLIC_KEY must contain a public key, never a private key.'
+                            }
+                            def effectivePubKey = params.SSH_PUBLIC_KEY?.trim() ? params.SSH_PUBLIC_KEY.trim() : 'placeholder-destroy-unused'
+                            sh 'mkdir -p "${JENKINS_HOME}/cda-tfstate"'
+                            withCredentials([
+                                string(credentialsId: 'aws-access-key-id', variable: 'AWS_ACCESS_KEY_ID'),
+                                string(credentialsId: 'aws-secret-access-key', variable: 'AWS_SECRET_ACCESS_KEY')
+                            ]) {
+                                withEnv([
+                                    "AWS_DEFAULT_REGION=${params.AWS_REGION}",
+                                    "TF_VAR_aws_region=${params.AWS_REGION}",
+                                    "TF_VAR_deployment_id=${params.DEPLOYMENT_ID}",
+                                    "TF_VAR_instance_type=${params.AWS_INSTANCE_TYPE}",
+                                    "TF_VAR_ssh_admin_cidr=${params.SSH_ADMIN_CIDR}",
+                                    "TF_VAR_ssh_public_key=${effectivePubKey}",
+                                    "TF_VAR_application_exposure=${params.APPLICATION_EXPOSURE}",
+                                    "TF_VAR_app_port=${env.APP_PORT}",
+                                    "TF_VAR_lambda_function_name=${params.LAMBDA_FUNCTION_NAME}"
+                                ]) {
+                                    sh 'terraform init -input=false'
+                                    if (params.DESTROY_MODE) {
+                                        sh 'terraform plan -destroy -input=false -state="${TF_STATE_PATH}" -out="${TF_PLAN_PATH}"'
+                                    } else {
+                                        sh 'terraform plan -input=false -state="${TF_STATE_PATH}" -out="${TF_PLAN_PATH}"'
+                                    }
+                                }
+                            }
+                        } else if (params.DESTROY_MODE) {
+                            echo "Destroy mode requested for private deployment ${params.DEPLOYMENT_ID}."
+                        } else {
+                            echo "Prepared private Terraform validation for deployment ${params.DEPLOYMENT_ID} (state key: ${params.DEPLOYMENT_ID})."
+                        }
+                    }
+                }
+            }
+        }
+
+        stage('Approval Gate') {
+            when {
+                expression { return params.APPROVAL_REQUIRED }
+            }
+            steps {
+                script {
+                    reportStatus('awaiting_approval', "Waiting for manual approval on build #${env.BUILD_NUMBER}.")
+                    def actionLabel = params.DESTROY_MODE ? 'DESTROY infrastructure' : 'APPLY Terraform plan'
+                    def billableNote = params.DEPLOYMENT_TARGET == 'aws' ? " (AWS region ${params.AWS_REGION}, ${params.AWS_INSTANCE_TYPE} — may incur charges)" : ''
+                    input message: "Approve to ${actionLabel} for deployment ${params.DEPLOYMENT_ID} (${params.DEPLOYMENT_TARGET})${billableNote}?", ok: 'Approve'
+                }
+            }
+        }
+
+        stage('Terraform Apply / Destroy') {
+            steps {
+                script {
+                    reportStatus('provisioning', "Provisioning stage started on build #${env.BUILD_NUMBER} (${params.DEPLOYMENT_TARGET}).")
+                    if (params.DEPLOYMENT_TARGET == 'aws') {
+                        dir("${env.TF_DIR}") {
+                            withCredentials([
+                                string(credentialsId: 'aws-access-key-id', variable: 'AWS_ACCESS_KEY_ID'),
+                                string(credentialsId: 'aws-secret-access-key', variable: 'AWS_SECRET_ACCESS_KEY')
+                            ]) {
+                                withEnv([
+                                    "AWS_DEFAULT_REGION=${params.AWS_REGION}"
+                                ]) {
+                                    sh 'terraform apply -input=false -auto-approve "${TF_PLAN_PATH}"'
+                                    if (!params.DESTROY_MODE) {
+                                        env.AWS_INSTANCE_ID = sh(script: 'terraform output -state="${TF_STATE_PATH}" -raw instance_id', returnStdout: true).trim()
+                                        env.AWS_PUBLIC_IP = sh(script: 'terraform output -state="${TF_STATE_PATH}" -raw public_ip', returnStdout: true).trim()
+                                        env.AWS_SG_ID = sh(script: 'terraform output -state="${TF_STATE_PATH}" -raw security_group_id', returnStdout: true).trim()
+                                        reportStatus(
+                                            'provisioning',
+                                            "Provisioned EC2 ${env.AWS_INSTANCE_ID} (${env.AWS_PUBLIC_IP}), SG ${env.AWS_SG_ID}.",
+                                            env.AWS_SG_ID,
+                                            "http://${env.AWS_PUBLIC_IP}:${env.APP_PORT}"
+                                        )
+                                    } else {
+                                        reportStatus('failed', "Destroyed AWS resources for deployment ${params.DEPLOYMENT_ID}.")
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        echo 'Private apply/destroy runs only when hypervisor credentials/config are enabled.'
+                    }
+                }
+            }
+        }
+
+        stage('Ansible Configure & Firewall') {
+            when {
+                expression { return !params.DESTROY_MODE }
+            }
+            steps {
+                script {
+                    reportStatus('configuring', "Ansible host configuration and host firewall stage (${env.ANSIBLE_PLAYBOOK}).")
+                    if (params.DEPLOYMENT_TARGET == 'aws' && env.AWS_PUBLIC_IP?.trim()) {
+                        withCredentials([sshUserPrivateKey(credentialsId: 'aws-ec2-ssh-key', keyFileVariable: 'EC2_SSH_KEY', usernameVariable: 'EC2_SSH_USER')]) {
+                            sh '''
+                                set -eu
+                                if command -v ansible-playbook >/dev/null 2>&1; then
+                                    mkdir -p "${JENKINS_HOME}/cda-tfstate"
+                                    printf "[aws_vms]\\n%s ansible_user=%s ansible_ssh_private_key_file=%s ansible_ssh_common_args='-o StrictHostKeyChecking=accept-new'\\n" \
+                                      "${AWS_PUBLIC_IP}" "${EC2_SSH_USER}" "${EC2_SSH_KEY}" > "${JENKINS_HOME}/cda-tfstate/inventory-${DEPLOYMENT_ID}.ini"
+                                    ansible-playbook -i "${JENKINS_HOME}/cda-tfstate/inventory-${DEPLOYMENT_ID}.ini" "${ANSIBLE_PLAYBOOK}" \
+                                      -e "app_image=${IMAGE_TAG}" \
+                                      -e "app_port=${APP_PORT}" \
+                                      -e "application_exposure=${APPLICATION_EXPOSURE}" \
+                                      -e "ssh_admin_cidr=${SSH_ADMIN_CIDR}" \
+                                      -e "build_on_host=true" \
+                                      -e "build_sha=${SHORT_SHA}" \
+                                      -e "sample_app_src=${WORKSPACE}/sample-app"
+                                else
+                                    echo "ansible-playbook is not installed inside this Jenkins agent; skipping automatic Ansible run."
+                                fi
+                            '''
+                        }
+                    } else {
+                        echo "Playbook path: ${env.ANSIBLE_PLAYBOOK}"
+                    }
+                }
+            }
+        }
+
+        stage('Health Check') {
+            when {
+                expression { return !params.DESTROY_MODE }
+            }
+            steps {
+                script {
+                    reportStatus('health_checking', 'Running HTTP /health check against deployed app.')
+                    if (params.DEPLOYMENT_TARGET == 'aws' && env.AWS_PUBLIC_IP?.trim()) {
+                        sh '''
+                            set -eu
+                            URL="http://${AWS_PUBLIC_IP}:${APP_PORT}/health"
+                            for i in $(seq 1 12); do
+                                if curl -sf --max-time 5 "$URL"; then
+                                    echo ""
+                                    echo "Health check passed: $URL"
+                                    exit 0
+                                fi
+                                sleep 5
+                            done
+                            echo "Health check failed after retries: $URL"
+                            exit 1
+                        '''
+                    } else {
+                        echo 'Health check executes against the real VM/EC2 endpoint once provisioned.'
+                    }
+                }
+            }
+        }
+
+        stage('Invoke AWS Lambda Notifier') {
+            when {
+                expression { return params.DEPLOYMENT_TARGET == 'aws' && !params.DESTROY_MODE }
+            }
+            steps {
+                script {
+                    withCredentials([
+                        string(credentialsId: 'aws-access-key-id', variable: 'AWS_ACCESS_KEY_ID'),
+                        string(credentialsId: 'aws-secret-access-key', variable: 'AWS_SECRET_ACCESS_KEY')
+                    ]) {
+                        withEnv(["AWS_DEFAULT_REGION=${params.AWS_REGION}"]) {
+                            def lambdaPayload = groovy.json.JsonOutput.toJson([
+                                deployment_id: params.DEPLOYMENT_ID,
+                                status: 'succeeded',
+                                message: "Jenkins build #${env.BUILD_NUMBER} deployed ${env.AWS_INSTANCE_ID ?: 'ec2'} (${env.AWS_PUBLIC_IP ?: 'n/a'})."
+                            ])
+                            writeFile file: "${env.JENKINS_HOME}/cda-tfstate/lambda-payload-${params.DEPLOYMENT_ID}.json", text: lambdaPayload
+                            sh '''
+                                set -eu
+                                if command -v aws >/dev/null 2>&1; then
+                                    aws lambda invoke \
+                                      --region "${AWS_REGION}" \
+                                      --function-name "${LAMBDA_FUNCTION_NAME}" \
+                                      --cli-binary-format raw-in-base64-out \
+                                      --payload "file://${JENKINS_HOME}/cda-tfstate/lambda-payload-${DEPLOYMENT_ID}.json" \
+                                      "${JENKINS_HOME}/cda-tfstate/lambda-response-${DEPLOYMENT_ID}.json"
+                                    cat "${JENKINS_HOME}/cda-tfstate/lambda-response-${DEPLOYMENT_ID}.json"
+                                else
+                                    echo "aws CLI not installed inside this Jenkins agent; invoke via backend POST /api/v1/lambda/invoke instead."
+                                fi
+                            '''
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            script {
+                def finalState = params.DESTROY_MODE ? 'failed' : (currentBuild.currentResult == 'SUCCESS' ? 'succeeded' : 'failed')
+                reportStatus(
+                    finalState,
+                    "Jenkins build #${env.BUILD_NUMBER} finished with result: ${currentBuild.currentResult}.",
+                    env.AWS_SG_ID ?: null,
+                    env.AWS_PUBLIC_IP ? "http://${env.AWS_PUBLIC_IP}:${env.APP_PORT}" : null
+                )
+            }
+        }
+    }
+}
+
+def reportStatus(String status, String message, String resourceId = null, String resourceEndpoint = null) {
+    def url = "${params.CALLBACK_BASE_URL}/api/v1/deployments/${params.DEPLOYMENT_ID}/callback"
+    def bodyMap = [
+        status: status,
+        message: message,
+        jenkins_build_number: env.BUILD_NUMBER ? env.BUILD_NUMBER.toInteger() : null,
+        jenkins_build_url: env.BUILD_URL ?: null,
+        logs_append: "[build #${env.BUILD_NUMBER}] ${message}"
+    ]
+    if (resourceId) {
+        bodyMap.resource_id = resourceId
+    }
+    if (resourceEndpoint) {
+        bodyMap.resource_endpoint = resourceEndpoint
+    }
+    def payload = groovy.json.JsonOutput.toJson(bodyMap)
+    try {
+        sh """
+            curl -sf -X POST -H 'Content-Type: application/json' \
+              -d '${payload.replace("'", "'\\''")}' \
+              '${url}' || true
+        """
+    } catch (Exception err) {
+        echo "Callback skipped: ${err.message}"
+    }
+}

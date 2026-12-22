@@ -9,7 +9,7 @@ Any non-terminal state may also transition to `failed`.
 
 ALLOWED_TRANSITIONS: dict[str, set[str]] = {
     "pending": {"planning", "failed"},
-    "planning": {"awaiting_approval", "failed"},
+    "planning": {"awaiting_approval", "provisioning", "failed"},
     "awaiting_approval": {"provisioning", "failed"},
     "provisioning": {"configuring", "failed"},
     "configuring": {"health_checking", "failed"},

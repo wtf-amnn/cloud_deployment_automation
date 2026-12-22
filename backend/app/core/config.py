@@ -7,12 +7,33 @@ import os
 from pathlib import Path
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
+REPO_ROOT = BACKEND_DIR.parent
 DEFAULT_DB_PATH = BACKEND_DIR / "cloud_deploy.db"
 DEFAULT_DATABASE_URL = f"sqlite:///{DEFAULT_DB_PATH.as_posix()}"
 
 
+def load_local_env() -> None:
+    """Load non-secret local development values from <repo-root>/.env if present.
+
+    Real shell/OS environment variables always take precedence (override=False).
+    Skipped during unit tests when CDA_DISABLE_DOTENV=1.
+    """
+    if os.getenv("CDA_DISABLE_DOTENV", "").strip() == "1":
+        return
+    env_path = REPO_ROOT / ".env"
+    if not env_path.is_file():
+        return
+    from dotenv import load_dotenv
+
+    load_dotenv(dotenv_path=env_path, override=False)
+
+
 def get_database_url() -> str:
-    return os.getenv("DATABASE_URL", DEFAULT_DATABASE_URL)
+    url = os.getenv("DATABASE_URL", DEFAULT_DATABASE_URL).strip()
+    if url.startswith("sqlite:///./"):
+        rel_path = url[len("sqlite:///./") :]
+        return f"sqlite:///{(BACKEND_DIR / rel_path).as_posix()}"
+    return url
 
 
 def get_allowed_origins() -> list[str]:
@@ -80,6 +101,11 @@ def get_aws_ssh_public_key() -> str:
     if "PRIVATE KEY" in key:
         raise ValueError("AWS_SSH_PUBLIC_KEY must contain a public key, never a private key.")
     return key
+
+
+def get_github_token() -> str:
+    """Return optional GitHub PAT from environment (never persisted in DB)."""
+    return os.getenv("GITHUB_TOKEN", "").strip()
 
 
 def is_aws_configured() -> bool:

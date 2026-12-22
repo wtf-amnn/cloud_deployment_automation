@@ -65,18 +65,26 @@ backend\.venv\Scripts\pytest
 npm --prefix frontend test
 ```
 
-## Feature Status (End of Phase 4)
+## Documentation
+
+- [docs/architecture.md](docs/architecture.md) — component diagram and end-to-end flow
+- [docs/setup-local.md](docs/setup-local.md) — local Windows setup, env vars, Jenkins, and test commands
+- [docs/setup-private-hypervisor.md](docs/setup-private-hypervisor.md) — `Ubuntu-Dev` (VirtualBox) target setup & Proxmox/libvirt note
+- [docs/setup-aws.md](docs/setup-aws.md) — least-privilege IAM permissions, cost warning, SCP blocker, cleanup checklist
+- [docs/security.md](docs/security.md) — intentional no-login local-only security model & confirmation gates
+- [docs/demo-script.md](docs/demo-script.md) — step-by-step college presentation script
+
+## Feature Status (Phase 6 Complete — Code, Tests & Docs)
 
 | Feature | Status |
 |---|---|
 | Repository skeleton, `.gitignore`, `.env.example` | Done (Phase 1) |
 | FastAPI backend health endpoint (`GET /api/v1/health`) | Done (Phase 1) |
 | React + Vite dashboard shell & live health-check widget | Done (Phase 1) |
-| Backend & frontend test harnesses | Done (Phase 1) |
 | Sample containerized app (`sample-app/`) | Done (Phase 2) |
 | SQLite database, SQLAlchemy models, Alembic & `/api/v1` CRUD API | Done (Phase 3) |
-| Frontend wired to live data (Overview, New, Detail, Firewall, History) | Done (Phase 3) |
-| Local Jenkins container, `Jenkinsfile`, provider interface & firewall plan | Done (Phase 4) |
-| Private hypervisor live deployment (Proxmox VE / libvirt) | Not configured — see `docs/setup-private-hypervisor.md` (mocked tests only) |
-| AWS EC2, Security Groups & Lambda notifier | Not yet implemented (Phase 5) |
-| End-to-end verification & demo polish | Not yet implemented (Phase 6) |
+| Local Jenkins container (`cda-jenkins:phase5`), `Jenkinsfile`, provider interface | Done (Phase 4–5) |
+| Private deployment (`Ubuntu-Dev`, honestly labeled `virtualbox`) | Verified live (SSH, Docker, `/health`, UFW `plan → apply → verify`) |
+| AWS EC2, Security Groups, Lambda & DynamoDB code/IaC | Validated & unit-tested (mocked); live apply blocked by AWS Organizations SCP (`p-1df3r26k`) |
+| Phase 6 dashboard polish (Overview live tests, Review step, cost warning, stages, `/health-check`) | Done & tested |
+| Documentation set, full test suite, secrets scan | Done (2026-12-22) |

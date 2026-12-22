@@ -15,6 +15,14 @@ class JenkinsNotConfiguredError(RuntimeError):
     """Raised when Jenkins URL or job name is not configured in environment variables."""
 
 
+class JenkinsTriggerError(RuntimeError):
+    """Raised when a remote Jenkins API request fails (HTTP error or connection failure)."""
+
+    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
 @dataclass(frozen=True)
 class JenkinsConfig:
     base_url: str | None
@@ -25,6 +33,10 @@ class JenkinsConfig:
     @property
     def is_configured(self) -> bool:
         return bool(self.base_url and self.job_name)
+
+    @property
+    def has_auth(self) -> bool:
+        return bool(self.username and self.api_token)
 
 
 def load_jenkins_config() -> JenkinsConfig:
@@ -46,9 +58,10 @@ def build_pipeline_parameters(
     target: str,
     repo_url: str,
     repo_ref: str,
-    docker_image: str = "sample-app",
+    docker_image: str = "user-app",
+    app_port: int = 8080,
     exposure: str = "internal",
-    approval_required: bool = True,
+    approval_required: bool = False,
     destroy_mode: bool = False,
     private_vm_name: str = "",
     aws_region: str = "us-east-1",
@@ -78,6 +91,7 @@ def build_pipeline_parameters(
         "SOURCE_REPOSITORY": repo_url,
         "SOURCE_REF": repo_ref,
         "DOCKER_IMAGE": docker_image,
+        "APP_PORT": str(app_port),
         "APPROVAL_REQUIRED": "true" if approval_required else "false",
         "DESTROY_MODE": "true" if destroy_mode else "false",
         "PRIVATE_VM_NAME": private_vm_name,
@@ -106,13 +120,40 @@ def trigger_jenkins_build(
     trigger_url = f"{cfg.base_url}/job/{cfg.job_name}/buildWithParameters"
     auth = (cfg.username, cfg.api_token) if cfg.username and cfg.api_token else None
 
-    if http_client is not None:
-        resp = http_client.post(trigger_url, data=params, auth=auth, timeout=15.0)
-    else:
-        with httpx.Client() as client:
-            resp = client.post(trigger_url, data=params, auth=auth, timeout=15.0)
+    try:
+        if http_client is not None:
+            resp = http_client.post(trigger_url, data=params, auth=auth, timeout=15.0)
+        else:
+            with httpx.Client() as client:
+                resp = client.post(trigger_url, data=params, auth=auth, timeout=15.0)
+        resp.raise_for_status()
+    except httpx.HTTPStatusError as exc:
+        code = exc.response.status_code
+        if code in (401, 403):
+            hint = (
+                "JENKINS_API_TOKEN is missing in the backend process environment "
+                "(restart the backend in a shell where JENKINS_API_TOKEN is set)."
+                if not cfg.has_auth
+                else "Verify JENKINS_USER and JENKINS_API_TOKEN are valid and have build permission."
+            )
+            raise JenkinsTriggerError(
+                f"Jenkins rejected build trigger with HTTP {code}: {hint}",
+                status_code=code,
+            ) from exc
+        if code == 404:
+            raise JenkinsTriggerError(
+                f"Jenkins job '{cfg.job_name}' was not found at {trigger_url} (HTTP 404).",
+                status_code=code,
+            ) from exc
+        raise JenkinsTriggerError(
+            f"Jenkins returned HTTP {code} when triggering '{cfg.job_name}'.",
+            status_code=code,
+        ) from exc
+    except httpx.RequestError as exc:
+        raise JenkinsTriggerError(
+            f"Could not reach Jenkins at {cfg.base_url}: {exc}"
+        ) from exc
 
-    resp.raise_for_status()
     return {
         "triggered": True,
         "status_code": resp.status_code,
@@ -137,11 +178,20 @@ def fetch_jenkins_build_logs(
     logs_url = f"{cfg.base_url}/job/{cfg.job_name}/{build_number}/consoleText"
     auth = (cfg.username, cfg.api_token) if cfg.username and cfg.api_token else None
 
-    if http_client is not None:
-        resp = http_client.get(logs_url, auth=auth, timeout=15.0)
-    else:
-        with httpx.Client() as client:
-            resp = client.get(logs_url, auth=auth, timeout=15.0)
-
-    resp.raise_for_status()
+    try:
+        if http_client is not None:
+            resp = http_client.get(logs_url, auth=auth, timeout=15.0)
+        else:
+            with httpx.Client() as client:
+                resp = client.get(logs_url, auth=auth, timeout=15.0)
+        resp.raise_for_status()
+    except httpx.HTTPStatusError as exc:
+        raise JenkinsTriggerError(
+            f"Jenkins returned HTTP {exc.response.status_code} fetching logs for build #{build_number}.",
+            status_code=exc.response.status_code,
+        ) from exc
+    except httpx.RequestError as exc:
+        raise JenkinsTriggerError(
+            f"Could not reach Jenkins at {cfg.base_url}: {exc}"
+        ) from exc
     return resp.text

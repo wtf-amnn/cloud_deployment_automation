@@ -201,9 +201,10 @@ def test_jenkins_parameter_construction_and_mocked_trigger() -> None:
         repo_ref="main",
         ssh_admin_cidr="203.0.113.10/32",
     )
-    assert params["APPROVAL_REQUIRED"] == "true"
+    assert params["APPROVAL_REQUIRED"] == "false"
     assert params["DESTROY_MODE"] == "false"
     assert params["DEPLOYMENT_TARGET"] == "private"
+    assert params["APP_PORT"] == "8080"
 
     with pytest.raises(JenkinsNotConfiguredError):
         trigger_jenkins_build(

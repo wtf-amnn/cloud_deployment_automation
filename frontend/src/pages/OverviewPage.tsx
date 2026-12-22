@@ -3,6 +3,7 @@ import { Link } from "react-router-dom";
 import {
   api,
   type Connection,
+  type ConnectionTestResponse,
   type Deployment,
   type DeploymentStatus,
   type LambdaInvocation,
@@ -23,6 +24,14 @@ export function OverviewPage() {
   const [invocations, setInvocations] = useState<LambdaInvocation[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+
+  // Connection live test state
+  const [testingConnId, setTestingConnId] = useState<string | null>(null);
+  const [connTestResults, setConnTestResults] = useState<
+    Record<string, ConnectionTestResponse>
+  >({});
+  const [connError, setConnError] = useState<string | null>(null);
+  const [creatingTarget, setCreatingTarget] = useState<string | null>(null);
 
   // Manual Lambda test invocation state
   const [lambdaDepId, setLambdaDepId] = useState<string>("");
@@ -61,6 +70,46 @@ export function OverviewPage() {
     void loadOverview();
   }, [loadOverview]);
 
+  async function handleTestConnection(conn: Connection) {
+    setTestingConnId(conn.id);
+    setConnError(null);
+    try {
+      const res = await api.testConnection(conn.id);
+      setConnTestResults((prev) => ({ ...prev, [conn.id]: res }));
+      const refreshed = await api.listConnections();
+      setConnections(refreshed);
+    } catch (err) {
+      setConnError(
+        err instanceof Error ? err.message : `Failed to test ${conn.name}.`
+      );
+    } finally {
+      setTestingConnId(null);
+    }
+  }
+
+  async function handleCreateDefaultConnection(target: "private" | "aws") {
+    setCreatingTarget(target);
+    setConnError(null);
+    try {
+      const name = target === "private" ? "private-default" : "aws-default";
+      const description =
+        target === "private"
+          ? "Default local private hypervisor connection"
+          : "Default AWS EC2/Lambda connection";
+      await api.createConnection({ name, target, description, config: {} });
+      const refreshed = await api.listConnections();
+      setConnections(refreshed);
+    } catch (err) {
+      setConnError(
+        err instanceof Error
+          ? err.message
+          : `Failed to register ${target} connection.`
+      );
+    } finally {
+      setCreatingTarget(null);
+    }
+  }
+
   async function handleInvokeLambda(event: FormEvent) {
     event.preventDefault();
     setInvoking(true);
@@ -90,8 +139,11 @@ export function OverviewPage() {
   const privateCount = deployments.filter((d) => d.target === "private").length;
   const awsCount = deployments.filter((d) => d.target === "aws").length;
   const succeededCount = deployments.filter((d) => d.status === "succeeded").length;
+  const failedCount = deployments.filter((d) => d.status === "failed").length;
   const recent = deployments.slice(0, 5);
   const awsConfigured = Boolean(providers?.aws.configured);
+  const hasPrivateConn = connections.some((c) => c.target === "private");
+  const hasAwsConn = connections.some((c) => c.target === "aws");
 
   return (
     <section>
@@ -134,13 +186,18 @@ export function OverviewPage() {
             <span className={providers.private.configured ? "badge badge-ok" : "badge badge-warn"}>
               {providers.private.label}
             </span>
-            <span className={providers.jenkins.configured ? "badge badge-ok" : "badge badge-neutral"}>
+            <span className={providers.jenkins.configured && providers.jenkins.auth_configured !== false ? "badge badge-ok" : "badge badge-warn"}>
               {providers.jenkins.label}
             </span>
             <span className={providers.aws.configured ? "badge badge-ok" : "badge badge-warn"}>
               {providers.aws.label}
             </span>
           </div>
+          {providers.jenkins.reason && providers.jenkins.auth_configured === false && (
+            <p className="muted" style={{ marginTop: "0.55rem", fontSize: "0.84rem", marginBottom: 0 }}>
+              {providers.jenkins.reason}
+            </p>
+          )}
           {!providers.aws.configured && providers.aws.reason && (
             <p className="muted" style={{ marginTop: "0.55rem", fontSize: "0.84rem", marginBottom: 0 }}>
               {providers.aws.reason}
@@ -169,9 +226,101 @@ export function OverviewPage() {
           <div className="stat-value">{loading ? "–" : succeededCount}</div>
         </div>
         <div className="stat-card">
+          <div className="stat-label">Failed</div>
+          <div className="stat-value">{loading ? "–" : failedCount}</div>
+        </div>
+        <div className="stat-card">
           <div className="stat-label">Connections</div>
           <div className="stat-value">{loading ? "–" : connections.length}</div>
         </div>
+      </div>
+
+      <div className="card">
+        <div className="actions-row" style={{ justifyContent: "space-between", marginBottom: "0.5rem" }}>
+          <h3 style={{ margin: 0 }}>Live Target Connection Status</h3>
+          <div className="actions-row">
+            {!hasPrivateConn && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={creatingTarget !== null}
+                onClick={() => void handleCreateDefaultConnection("private")}
+              >
+                {creatingTarget === "private" ? "Adding..." : "Register Private Target"}
+              </button>
+            )}
+            {!hasAwsConn && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={creatingTarget !== null}
+                onClick={() => void handleCreateDefaultConnection("aws")}
+              >
+                {creatingTarget === "aws" ? "Adding..." : "Register AWS Target"}
+              </button>
+            )}
+          </div>
+        </div>
+        {connError && <div className="banner banner-err">{connError}</div>}
+        {connections.length === 0 ? (
+          <p className="muted" style={{ marginBottom: 0 }}>
+            No saved target connections yet. Register a private or AWS target to run live connectivity checks via{" "}
+            <code className="mono">POST /api/v1/connections/&lt;id&gt;/test</code>.
+          </p>
+        ) : (
+          <div className="table-wrap">
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>Name</th>
+                  <th>Target</th>
+                  <th>Status</th>
+                  <th>Last Result</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                {connections.map((conn) => {
+                  const lastTest = connTestResults[conn.id];
+                  const badgeClass =
+                    conn.status === "connected"
+                      ? "badge badge-ok"
+                      : conn.status === "error"
+                        ? "badge badge-err"
+                        : "badge badge-warn";
+                  return (
+                    <tr key={conn.id}>
+                      <td className="mono">{conn.name}</td>
+                      <td>
+                        <span className="badge badge-info">{conn.target}</span>
+                      </td>
+                      <td>
+                        <span className={badgeClass}>{conn.status}</span>
+                      </td>
+                      <td className="muted" style={{ fontSize: "0.82rem" }}>
+                        {lastTest
+                          ? lastTest.message
+                          : conn.last_checked_at
+                            ? `Last checked ${new Date(conn.last_checked_at).toLocaleString()}`
+                            : "Not yet tested"}
+                      </td>
+                      <td>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          disabled={testingConnId === conn.id}
+                          onClick={() => void handleTestConnection(conn)}
+                        >
+                          {testingConnId === conn.id ? "Testing..." : "Test Connection"}
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
       </div>
 
       <div className="card">
@@ -329,8 +478,8 @@ export function OverviewPage() {
       </div>
 
       <div className="card">
-        <h3>Recent Deployments</h3>
-        {loading && <p className="muted">Loading deployments...</p>}
+        <h3>Recent Activity</h3>
+        {loading && <p className="muted">Loading activity...</p>}
         {!loading && recent.length === 0 && (
           <p className="muted">
             No deployments yet.{" "}
@@ -346,7 +495,8 @@ export function OverviewPage() {
                   <th>Target</th>
                   <th>Ref</th>
                   <th>Status</th>
-                  <th>Created</th>
+                  <th>Live URL</th>
+                  <th>Updated</th>
                 </tr>
               </thead>
               <tbody>
@@ -364,8 +514,23 @@ export function OverviewPage() {
                         {dep.status}
                       </span>
                     </td>
+                    <td className="muted mono" style={{ fontSize: "0.8rem" }}>
+                      {dep.resource_endpoint ? (
+                        <a
+                          href={dep.resource_endpoint}
+                          target="_blank"
+                          rel="noreferrer"
+                        >
+                          {dep.resource_endpoint}
+                        </a>
+                      ) : dep.jenkins_build_number !== null ? (
+                        `#${dep.jenkins_build_number}`
+                      ) : (
+                        "Not triggered"
+                      )}
+                    </td>
                     <td className="muted">
-                      {new Date(dep.created_at).toLocaleString()}
+                      {new Date(dep.updated_at).toLocaleString()}
                     </td>
                   </tr>
                 ))}

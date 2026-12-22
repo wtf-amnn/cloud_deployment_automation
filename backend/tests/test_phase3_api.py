@@ -96,10 +96,10 @@ def test_connection_crud_and_stub_test(client: TestClient) -> None:
     )
     assert dup.status_code == 409
 
-    # Test endpoint is honestly stubbed
+    # Test endpoint is implemented and honestly reports unconfigured when unset
     test_resp = client.post(f"/api/v1/connections/{conn_id}/test")
     assert test_resp.status_code == 200
-    assert test_resp.json()["implemented"] is False
+    assert test_resp.json()["implemented"] is True
     assert test_resp.json()["status"] == "unconfigured"
 
     # Reject secret-like key in config

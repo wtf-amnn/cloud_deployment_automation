@@ -160,16 +160,41 @@ export interface LambdaInvocation {
   invoked_at: string;
 }
 
+export interface ConnectionTestResponse {
+  id: string;
+  status: string;
+  implemented: boolean;
+  message: string;
+}
+
+export interface DeploymentHealthCheckResponse {
+  deployment_id: string;
+  endpoint: string | null;
+  reachable: boolean;
+  status_code: number | null;
+  body: Record<string, unknown> | string | null;
+  checked_at: string;
+  message: string;
+}
+
 export interface TriggerResponse {
   triggered: boolean;
+  mode?: string;
+  approval_required?: boolean;
+  message?: string;
   status_code?: number;
   queue_url?: string | null;
   trigger_url?: string;
   destroy_mode?: boolean;
+  destroyed?: boolean;
+  freed_port?: number | null;
+  app_id?: string;
 }
 
 export interface ProviderEntryStatus {
   configured: boolean;
+  auth_configured?: boolean;
+  multi_app?: boolean;
   kind?: string | null;
   region?: string;
   lambda_function_name?: string;
@@ -180,6 +205,7 @@ export interface ProviderEntryStatus {
 }
 
 export interface ProvidersStatusResponse {
+  github_token_configured?: boolean;
   private: ProviderEntryStatus;
   aws: ProviderEntryStatus;
   jenkins: ProviderEntryStatus;
@@ -255,6 +281,23 @@ export const api = {
 
   listConnections: () => apiRequest<Connection[]>("/api/v1/connections"),
 
+  createConnection: (input: {
+    name: string;
+    target: TargetType;
+    description?: string | null;
+    config?: Record<string, unknown>;
+  }) =>
+    apiRequest<Connection>("/api/v1/connections", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+
+  testConnection: (id: string) =>
+    apiRequest<ConnectionTestResponse>(
+      `/api/v1/connections/${encodeURIComponent(id)}/test`,
+      { method: "POST" }
+    ),
+
   listDeployments: (params?: { status?: string; target?: string }) => {
     const query = new URLSearchParams();
     if (params?.status) query.set("status", params.status);
@@ -286,6 +329,12 @@ export const api = {
   getDeploymentEvents: (id: string) =>
     apiRequest<DeploymentEvent[]>(
       `/api/v1/deployments/${encodeURIComponent(id)}/events`
+    ),
+
+  checkDeploymentHealth: (id: string) =>
+    apiRequest<DeploymentHealthCheckResponse>(
+      `/api/v1/deployments/${encodeURIComponent(id)}/health-check`,
+      { method: "POST" }
     ),
 
   listFirewallRules: (deploymentId: string) =>
@@ -348,10 +397,16 @@ export const api = {
       { method: "POST" }
     ),
 
-  triggerDeployment: (deploymentId: string) =>
+  triggerDeployment: (
+    deploymentId: string,
+    options?: { github_token?: string; approval_required?: boolean }
+  ) =>
     apiRequest<TriggerResponse>(
       `/api/v1/deployments/${encodeURIComponent(deploymentId)}/trigger`,
-      { method: "POST" }
+      {
+        method: "POST",
+        body: options ? JSON.stringify(options) : undefined,
+      }
     ),
 
   destroyDeployment: (deploymentId: string, confirmed: boolean) =>

@@ -22,12 +22,16 @@
   become: true
 
   vars:
+    app_id: "demo-app"
     app_container_name: sample-app
     app_image: "sample-app:dev"
     app_port: 8080
     application_exposure: internal
     ssh_port: 22
     ssh_admin_cidr: ""
+    repo_archive_path: ""
+    deploy_script_path: "{{ playbook_dir }}/../../scripts/deploy_repo.py"
+    remote_app_dir: "/opt/cda-apps/{{ app_id }}"
     build_on_host: true
     build_sha: "dev"
     sample_app_src: "{{ playbook_dir }}/../../../sample-app"
@@ -50,13 +54,14 @@
         update_cache: true
         cache_valid_time: 3600
 
-    - name: Install prerequisite packages (curl, ufw, docker.io)
+    - name: Install prerequisite packages (curl, ufw, docker.io, python3)
       ansible.builtin.apt:
         name:
           - ca-certificates
           - curl
           - ufw
           - docker.io
+          - python3
         state: present
 
     - name: Ensure Docker service is running and enabled
@@ -104,14 +109,52 @@
       community.general.ufw:
         state: enabled
 
-    - name: Ensure remote build directory exists
+    - name: Prepare remote app directory for submitted repository
+      ansible.builtin.file:
+        path: "{{ remote_app_dir }}/src"
+        state: directory
+        mode: "0755"
+      when: repo_archive_path | length > 0
+
+    - name: Copy universal deploy_repo.py script to EC2 host
+      ansible.builtin.copy:
+        src: "{{ deploy_script_path }}"
+        dest: "{{ remote_app_dir }}/deploy_repo.py"
+        mode: "0755"
+      when: repo_archive_path | length > 0
+
+    - name: Upload and extract submitted repository archive on EC2 host
+      ansible.builtin.unarchive:
+        src: "{{ repo_archive_path }}"
+        dest: "{{ remote_app_dir }}/src"
+        remote_src: false
+      when: repo_archive_path | length > 0
+
+    - name: Build and run submitted repository via deploy_repo.py
+      ansible.builtin.command:
+        cmd: >-
+          python3 {{ remote_app_dir }}/deploy_repo.py deploy
+          --app-id {{ app_id }}
+          --src {{ remote_app_dir }}/src
+          --host-port {{ app_port }}
+          --ufw-from {{ ssh_admin_cidr if application_exposure != 'public' else '' }}
+      register: deploy_repo_result
+      changed_when: true
+      when: repo_archive_path | length > 0
+
+    - name: Show universal deployer output
+      ansible.builtin.debug:
+        var: deploy_repo_result.stdout_lines
+      when: repo_archive_path | length > 0
+
+    - name: Ensure remote build directory exists (legacy sample-app fallback)
       ansible.builtin.file:
         path: "{{ remote_build_dir }}"
         state: directory
         mode: "0755"
-      when: build_on_host | bool
+      when: (repo_archive_path | length == 0) and (build_on_host | bool)
 
-    - name: Copy sample-app build context to EC2 host (no container registry required)
+    - name: Copy sample-app build context to EC2 host (legacy fallback when no repo_archive_path)
       ansible.builtin.copy:
         src: "{{ sample_app_src }}/{{ item }}"
         dest: "{{ remote_build_dir }}/{{ item }}"
@@ -121,22 +164,23 @@
         - Dockerfile
         - .dockerignore
         - requirements.txt
-      when: build_on_host | bool
+      when: (repo_archive_path | length == 0) and (build_on_host | bool)
 
-    - name: Build sample-app Docker image on EC2 host
+    - name: Build sample-app Docker image on EC2 host (legacy fallback)
       ansible.builtin.command:
         cmd: "docker build --build-arg BUILD_SHA={{ build_sha }} -t {{ app_image }} {{ remote_build_dir }}"
       changed_when: true
-      when: build_on_host | bool
+      when: (repo_archive_path | length == 0) and (build_on_host | bool)
 
-    - name: Stop existing container if present
+    - name: Stop existing sample-app container if present (legacy fallback)
       ansible.builtin.command:
         cmd: "docker rm -f {{ app_container_name }}"
       register: rm_result
       failed_when: false
       changed_when: rm_result.rc == 0
+      when: repo_archive_path | length == 0
 
-    - name: Run sample app container with restart policy
+    - name: Run sample app container with restart policy (legacy fallback)
       ansible.builtin.command:
         cmd: >-
           docker run -d
@@ -145,8 +189,9 @@
           -p {{ app_port }}:8080
           {{ app_image }}
       changed_when: true
+      when: repo_archive_path | length == 0
 
-    - name: Verify local /health endpoint inside EC2 guest
+    - name: Verify local /health endpoint inside EC2 guest (legacy fallback)
       ansible.builtin.uri:
         url: "http://127.0.0.1:{{ app_port }}/health"
         status_code: 200
@@ -154,6 +199,7 @@
       delay: 2
       register: health_check
       until: health_check.status == 200
+      when: repo_archive_path | length == 0
 
     - name: Capture active UFW status for verification
       ansible.builtin.command:

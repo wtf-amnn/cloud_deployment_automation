@@ -12,7 +12,7 @@ export default function App() {
       <aside className="sidebar">
         <div className="brand">
           <h1>Cloud Deployment Automation</h1>
-          <p>Local-only prototype &middot; Phase 4</p>
+          <p>Local-only prototype &middot; No login</p>
         </div>
 
         <nav className="nav" aria-label="Main navigation">

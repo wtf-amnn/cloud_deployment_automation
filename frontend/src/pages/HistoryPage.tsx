@@ -122,7 +122,7 @@ export function HistoryPage() {
                   <th>Target</th>
                   <th>Repository</th>
                   <th>Status</th>
-                  <th>Jenkins Build</th>
+                  <th>Live URL</th>
                   <th>Created</th>
                 </tr>
               </thead>
@@ -148,10 +148,20 @@ export function HistoryPage() {
                         {dep.status}
                       </span>
                     </td>
-                    <td className="muted">
-                      {dep.jenkins_build_number !== null
-                        ? `#${dep.jenkins_build_number}`
-                        : "Not yet triggered"}
+                    <td className="muted mono" style={{ fontSize: "0.8rem" }}>
+                      {dep.resource_endpoint ? (
+                        <a
+                          href={dep.resource_endpoint}
+                          target="_blank"
+                          rel="noreferrer"
+                        >
+                          {dep.resource_endpoint}
+                        </a>
+                      ) : dep.jenkins_build_number !== null ? (
+                        `#${dep.jenkins_build_number}`
+                      ) : (
+                        "Not yet triggered"
+                      )}
                     </td>
                     <td className="muted">
                       {new Date(dep.created_at).toLocaleString()}

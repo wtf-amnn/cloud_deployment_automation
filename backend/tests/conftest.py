@@ -1,6 +1,7 @@
 """Shared pytest fixtures using an isolated temporary SQLite database per test."""
 
 from collections.abc import Generator
+import os
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -13,7 +14,8 @@ from app.main import create_app
 
 @pytest.fixture()
 def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Generator[TestClient, None, None]:
-    # Isolate unit tests from any ambient host hypervisor/VirtualBox/AWS env vars.
+    # Isolate unit tests from local .env and ambient host hypervisor/VirtualBox/AWS env vars.
+    monkeypatch.setenv("CDA_DISABLE_DOTENV", "1")
     for var in (
         "PROXMOX_HOST",
         "LIBVIRT_URI",
@@ -23,6 +25,11 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Generator[TestCli
         "AWS_ACCESS_KEY_ID",
         "AWS_SECRET_ACCESS_KEY",
         "AWS_PROFILE",
+        "AWS_SSH_PUBLIC_KEY",
+        "SSH_ADMIN_CIDR",
+        "JENKINS_URL",
+        "JENKINS_USER",
+        "JENKINS_API_TOKEN",
     ):
         monkeypatch.delenv(var, raising=False)
 

@@ -18,6 +18,7 @@ export function NewDeploymentPage() {
   const [target, setTarget] = useState<TargetType>("private");
   const [exposure, setExposure] = useState<"internal" | "public">("internal");
   const [appPort, setAppPort] = useState("8080");
+  const [githubToken, setGithubToken] = useState("");
 
   // Private-specific config
   const [vmCores, setVmCores] = useState("2");
@@ -30,6 +31,7 @@ export function NewDeploymentPage() {
   const [planResult, setPlanResult] = useState<DeploymentPlanResponse | null>(
     null
   );
+  const [reviewing, setReviewing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [planning, setPlanning] = useState(false);
@@ -80,17 +82,29 @@ export function NewDeploymentPage() {
     }
   }
 
-  async function handleSubmit(event: FormEvent) {
+  function handleOpenReview(event: FormEvent) {
     event.preventDefault();
+    setError(null);
+    if (!appName.trim() || !repoUrl.trim()) {
+      setError("Application name and Git repository URL are required.");
+      return;
+    }
+    setReviewing(true);
+  }
+
+  async function handleConfirmCreate() {
     setError(null);
     setSubmitting(true);
     try {
       const created = await api.createDeployment(buildPayload());
-      navigate(`/deployments/${created.id}`);
+      navigate(`/deployments/${created.id}`, {
+        state: githubToken.trim() ? { githubToken: githubToken.trim() } : undefined,
+      });
     } catch (err) {
       setError(
         err instanceof Error ? err.message : "Failed to create deployment."
       );
+      setReviewing(false);
     } finally {
       setSubmitting(false);
     }
@@ -102,16 +116,21 @@ export function NewDeploymentPage() {
         <div>
           <h2>New Deployment</h2>
           <p>
-            Creates a persistent deployment record in SQLite. Provisioning runs
-            separately when you click <strong>Trigger Jenkins Build</strong>{" "}
-            on the deployment detail page (and pauses at Jenkins approval).
+            Deploy any public or private GitHub repository (Dockerfile,
+            docker-compose, React/Vite/SPA, Node.js, Python, or full-stack{" "}
+            <code className="mono">frontend/+backend/</code>). Builds and
+            deploys automatically with no Jenkins console approval prompt.
           </p>
         </div>
       </header>
 
       <div className="banner banner-info">
-        <strong>No secrets here:</strong> Cloud and hypervisor credentials live
-        only in Jenkins. The backend rejects secret-like config keys.
+        <strong>Multi-app &amp; no stored secrets:</strong> On{" "}
+        <strong>Ubuntu-Dev</strong>, each deployed app gets its own isolated
+        Docker container(s) and free localhost port (
+        <code className="mono">8100–8999</code>) so multiple apps run side by
+        side. Optional GitHub tokens are passed only in memory at trigger time
+        and are never saved to SQLite.
       </div>
 
       {target === "private" && !providers?.private.configured && (
@@ -119,6 +138,18 @@ export function NewDeploymentPage() {
           <strong>Private: not configured.</strong>{" "}
           {providers?.private.reason ??
             "No Proxmox VE or libvirt/KVM host is configured on this machine. Saving creates a SQLite record only."}
+        </div>
+      )}
+
+      {target === "aws" && (
+        <div className="banner banner-warn">
+          <strong>AWS Cost Warning:</strong> Deploying to AWS provisions real,
+          potentially billable resources (EC2{" "}
+          <code className="mono">{instanceType || "t3.micro"}</code>, encrypted
+          EBS volume, DynamoDB, and Lambda). Saving this record does{" "}
+          <em>not</em> incur charges — billable resources are created only after
+          you trigger Jenkins and approve the Terraform plan. Destroy test
+          resources after your demo.
         </div>
       )}
 
@@ -132,7 +163,7 @@ export function NewDeploymentPage() {
 
       {error && <div className="banner banner-err">{error}</div>}
 
-      <form className="card" onSubmit={(e) => void handleSubmit(e)}>
+      <form className="card" onSubmit={handleOpenReview}>
         <div className="form-grid">
           <div className="field">
             <label htmlFor="app-name">Application Name</label>
@@ -202,7 +233,7 @@ export function NewDeploymentPage() {
           </div>
 
           <div className="field">
-            <label htmlFor="app-port">App Port</label>
+            <label htmlFor="app-port">Preferred App Port</label>
             <input
               id="app-port"
               type="number"
@@ -211,6 +242,29 @@ export function NewDeploymentPage() {
               value={appPort}
               onChange={(e) => setAppPort(e.target.value)}
               required
+            />
+            <span className="muted" style={{ fontSize: "0.75rem" }}>
+              Auto-assigned (8100–8999) on Ubuntu-Dev if reserved or already used.
+            </span>
+          </div>
+        </div>
+
+        <div className="form-grid">
+          <div className="field">
+            <label htmlFor="github-token">
+              GitHub Token (optional — private repos only, never saved)
+            </label>
+            <input
+              id="github-token"
+              type="password"
+              autoComplete="off"
+              value={githubToken}
+              onChange={(e) => setGithubToken(e.target.value)}
+              placeholder={
+                providers?.github_token_configured
+                  ? "Server GITHUB_TOKEN env var is set (leave blank to reuse)"
+                  : "ghp_... or fine-grained PAT with Contents read access"
+              }
             />
           </div>
         </div>
@@ -280,10 +334,71 @@ export function NewDeploymentPage() {
             className="btn btn-primary"
             disabled={submitting || planning}
           >
-            {submitting ? "Creating..." : "Create Deployment"}
+            Review Deployment
           </button>
         </div>
       </form>
+
+      {reviewing && (
+        <div className="card">
+          <h3>Review Deployment Before Creating</h3>
+          <dl className="kv-grid">
+            <dt>Application</dt>
+            <dd className="mono">{appName.trim()}</dd>
+            <dt>Target</dt>
+            <dd>
+              <span className="badge badge-info">{target}</span>
+            </dd>
+            <dt>Repository</dt>
+            <dd className="mono">
+              {repoUrl.trim()} @{repoRef.trim() || "main"}
+            </dd>
+            <dt>Exposure</dt>
+            <dd className="mono">{exposure}</dd>
+            <dt>App Port</dt>
+            <dd className="mono">{appPort}</dd>
+            {target === "private" ? (
+              <>
+                <dt>VM Sizing</dt>
+                <dd className="mono">
+                  {vmCores} vCPU / {vmMemoryMb} MB RAM
+                </dd>
+              </>
+            ) : (
+              <>
+                <dt>AWS Region / Type</dt>
+                <dd className="mono">
+                  {awsRegion} / {instanceType}
+                </dd>
+              </>
+            )}
+          </dl>
+          {target === "aws" && (
+            <div className="banner banner-warn">
+              <strong>Reminder:</strong> AWS deployments may incur charges once
+              triggered and approved in Jenkins.
+            </div>
+          )}
+          <div className="actions-row" style={{ marginTop: "0.75rem" }}>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={submitting}
+              onClick={() => void handleConfirmCreate()}
+            >
+              {submitting ? "Creating..." : "Confirm & Create Deployment"}
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={submitting}
+              onClick={() => setReviewing(false)}
+            >
+              Back to Edit
+            </button>
+          </div>
+        </div>
+      )}
 
       {planResult && (
         <div className="card">

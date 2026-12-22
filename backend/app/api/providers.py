@@ -4,6 +4,7 @@ from fastapi import APIRouter
 
 from app.core.config import (
     get_aws_region,
+    get_github_token,
     get_lambda_function_name,
     get_private_provider_kind,
     get_vbox_ssh_settings,
@@ -44,9 +45,11 @@ def get_providers_status() -> dict:
     aws_ok = is_aws_configured()
     aws_region = get_aws_region()
     return {
+        "github_token_configured": bool(get_github_token()),
         "private": {
             "configured": private_ok,
             "kind": private_kind,
+            "multi_app": private_kind == "virtualbox",
             "label": private_label,
             "reason": private_reason,
         },
@@ -66,8 +69,24 @@ def get_providers_status() -> dict:
         },
         "jenkins": {
             "configured": jenkins_cfg.is_configured,
+            "auth_configured": jenkins_cfg.has_auth,
             "label": (
-                "Jenkins: configured" if jenkins_cfg.is_configured else "Jenkins: not configured"
+                "Jenkins: configured"
+                if jenkins_cfg.is_configured and jenkins_cfg.has_auth
+                else "Jenkins: missing API token"
+                if jenkins_cfg.is_configured and jenkins_cfg.username and not jenkins_cfg.api_token
+                else "Jenkins: configured"
+                if jenkins_cfg.is_configured
+                else "Jenkins: not configured"
+            ),
+            "reason": (
+                "Jenkins URL, job, user, and API token are configured."
+                if jenkins_cfg.is_configured and jenkins_cfg.has_auth
+                else "JENKINS_USER is set, but JENKINS_API_TOKEN is missing in the backend environment. Restart the backend in a shell with JENKINS_API_TOKEN set."
+                if jenkins_cfg.is_configured and jenkins_cfg.username and not jenkins_cfg.api_token
+                else "Jenkins URL and job name are set."
+                if jenkins_cfg.is_configured
+                else "Set JENKINS_URL and JENKINS_JOB_NAME to enable pipeline triggers."
             ),
             "url": jenkins_cfg.base_url,
             "job_name": jenkins_cfg.job_name,

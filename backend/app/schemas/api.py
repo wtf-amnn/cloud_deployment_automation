@@ -159,6 +159,13 @@ class DestroyRequest(BaseModel):
     confirmed: bool = False
 
 
+class TriggerDeploymentRequest(BaseModel):
+    """Optional transient trigger parameters (never persisted in SQLite)."""
+
+    github_token: str | None = Field(default=None, max_length=300)
+    approval_required: bool = False
+
+
 class FirewallPlanRequest(BaseModel):
     operation: Literal["add", "update", "delete"] = "add"
     rule_id: str | None = None
@@ -262,6 +269,16 @@ class DeploymentLogsResponse(BaseModel):
     deployment_id: str
     jenkins_build_number: int | None
     logs: str
+    message: str
+
+
+class DeploymentHealthCheckResponse(BaseModel):
+    deployment_id: str
+    endpoint: str | None
+    reachable: bool
+    status_code: int | None = None
+    body: dict[str, Any] | str | None = None
+    checked_at: datetime
     message: str
 
 

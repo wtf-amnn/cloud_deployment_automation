@@ -1,15 +1,28 @@
 import { useCallback, useEffect, useState } from "react";
-import { Link, useParams } from "react-router-dom";
+import { Link, useLocation, useParams } from "react-router-dom";
 import {
   api,
   type Deployment,
   type DeploymentEvent,
+  type DeploymentHealthCheckResponse,
   type DeploymentLogsResponse,
   type DeploymentStatus,
   type FirewallRule,
   type LambdaInvocation,
   type ProvidersStatusResponse,
 } from "../api/client";
+
+const STAGE_ORDER: DeploymentStatus[] = [
+  "pending",
+  "planning",
+  "awaiting_approval",
+  "provisioning",
+  "configuring",
+  "health_checking",
+  "succeeded",
+];
+
+const MAX_LOG_EXCERPT_CHARS = 8000;
 
 function statusBadgeClass(status: DeploymentStatus | string): string {
   if (status === "succeeded" || status === "verified") return "badge badge-ok";
@@ -18,8 +31,19 @@ function statusBadgeClass(status: DeploymentStatus | string): string {
   return "badge badge-warn";
 }
 
+const ACTIVE_STATES: Set<DeploymentStatus> = new Set([
+  "planning",
+  "awaiting_approval",
+  "provisioning",
+  "configuring",
+  "health_checking",
+]);
+
 export function DeploymentDetailPage() {
   const { id } = useParams();
+  const location = useLocation();
+  const initialToken =
+    (location.state as { githubToken?: string } | null)?.githubToken ?? "";
   const [deployment, setDeployment] = useState<Deployment | null>(null);
   const [events, setEvents] = useState<DeploymentEvent[]>([]);
   const [logs, setLogs] = useState<DeploymentLogsResponse | null>(null);
@@ -29,16 +53,20 @@ export function DeploymentDetailPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
+  const [githubToken, setGithubToken] = useState(initialToken);
   const [actionMessage, setActionMessage] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [triggering, setTriggering] = useState(false);
   const [showDestroyConfirm, setShowDestroyConfirm] = useState(false);
   const [destroyChecked, setDestroyChecked] = useState(false);
   const [destroying, setDestroying] = useState(false);
+  const [healthCheck, setHealthCheck] =
+    useState<DeploymentHealthCheckResponse | null>(null);
+  const [checkingHealth, setCheckingHealth] = useState(false);
 
-  const loadDetail = useCallback(async () => {
+  const loadDetail = useCallback(async (opts?: { silent?: boolean }) => {
     if (!id) return;
-    setLoading(true);
+    if (!opts?.silent) setLoading(true);
     setError(null);
     try {
       const [dep, evList, logResp, fwList, prov, invList] = await Promise.all([
@@ -60,7 +88,7 @@ export function DeploymentDetailPage() {
         err instanceof Error ? err.message : "Failed to load deployment."
       );
     } finally {
-      setLoading(false);
+      if (!opts?.silent) setLoading(false);
     }
   }, [id]);
 
@@ -68,20 +96,60 @@ export function DeploymentDetailPage() {
     void loadDetail();
   }, [loadDetail]);
 
+  // Auto-poll while the build/deploy pipeline is actively running
+  useEffect(() => {
+    if (!deployment || !ACTIVE_STATES.has(deployment.status)) return;
+    const timer = window.setInterval(() => {
+      void loadDetail({ silent: true });
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [deployment, loadDetail]);
+
+  async function handleHealthCheck() {
+    if (!deployment) return;
+    setCheckingHealth(true);
+    setActionError(null);
+    try {
+      const res = await api.checkDeploymentHealth(deployment.id);
+      setHealthCheck(res);
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : "Failed to run health check."
+      );
+    } finally {
+      setCheckingHealth(false);
+    }
+  }
+
   async function handleTrigger() {
     if (!deployment) return;
     setTriggering(true);
     setActionError(null);
     setActionMessage(null);
     try {
-      const res = await api.triggerDeployment(deployment.id);
-      setActionMessage(
-        `Triggered Jenkins build${res.queue_url ? ` (queue: ${res.queue_url})` : ""}.`
-      );
-      await loadDetail();
+      const options = {
+        approval_required: false,
+        ...(githubToken.trim() ? { github_token: githubToken.trim() } : {}),
+      };
+      const res = await api.triggerDeployment(deployment.id, options);
+      // Clear transient token immediately from component memory after dispatch
+      setGithubToken("");
+      if (res.mode === "virtualbox_direct") {
+        setActionMessage(
+          res.message ??
+            "Build & deploy started on Ubuntu-Dev. Watching live status automatically..."
+        );
+      } else {
+        setActionMessage(
+          `Triggered Jenkins build (auto-build & deploy, no approval prompt)${
+            res.queue_url ? ` — queue: ${res.queue_url}` : ""
+          }.`
+        );
+      }
+      await loadDetail({ silent: true });
     } catch (err) {
       setActionError(
-        err instanceof Error ? err.message : "Failed to trigger Jenkins build."
+        err instanceof Error ? err.message : "Failed to trigger build & deploy."
       );
     } finally {
       setTriggering(false);
@@ -95,14 +163,21 @@ export function DeploymentDetailPage() {
     setActionMessage(null);
     try {
       const res = await api.destroyDeployment(deployment.id, true);
-      setActionMessage(
-        `Triggered Jenkins DESTROY build (approval gate required in Jenkins)${
-          res.queue_url ? ` — queue: ${res.queue_url}` : ""
-        }.`
-      );
+      if (res.destroyed) {
+        setActionMessage(
+          `Destroyed app '${res.app_id ?? deployment.app_name}' on Ubuntu-Dev` +
+            `${res.freed_port ? ` (freed port ${res.freed_port})` : ""}. Other running apps were untouched.`
+        );
+      } else {
+        setActionMessage(
+          `Triggered Jenkins DESTROY build (approval gate required in Jenkins)${
+            res.queue_url ? ` — queue: ${res.queue_url}` : ""
+          }.`
+        );
+      }
       setShowDestroyConfirm(false);
       setDestroyChecked(false);
-      await loadDetail();
+      await loadDetail({ silent: true });
     } catch (err) {
       setActionError(
         err instanceof Error ? err.message : "Failed to trigger destroy."
@@ -136,12 +211,38 @@ export function DeploymentDetailPage() {
     );
   }
 
+  const isVboxPrivate =
+    deployment.target === "private" &&
+    providers?.private.kind === "virtualbox";
   const targetConfigured =
     deployment.target === "aws"
       ? Boolean(providers?.aws.configured)
       : Boolean(providers?.private.configured);
   const jenkinsConfigured = Boolean(providers?.jenkins.configured);
-  const canTrigger = targetConfigured && jenkinsConfigured;
+  const canTrigger = isVboxPrivate
+    ? targetConfigured && deployment.status === "pending"
+    : targetConfigured && jenkinsConfigured;
+  const canDestroy = isVboxPrivate
+    ? targetConfigured && deployment.config?.destroyed !== true
+    : targetConfigured && jenkinsConfigured;
+  const detectedStack =
+    typeof deployment.config?.detected_stack === "string"
+      ? deployment.config.detected_stack
+      : null;
+  const assignedHostPort =
+    typeof deployment.config?.host_port === "number" ||
+    typeof deployment.config?.host_port === "string"
+      ? deployment.config.host_port
+      : null;
+
+  const jenkinsAuthMissing =
+    !isVboxPrivate && providers?.jenkins.auth_configured === false;
+  const currentStageIdx = STAGE_ORDER.indexOf(deployment.status);
+  const rawLogs = logs?.logs ?? "";
+  const logExcerpt =
+    rawLogs.length > MAX_LOG_EXCERPT_CHARS
+      ? `... (truncated, showing last ${MAX_LOG_EXCERPT_CHARS} chars) ...\n${rawLogs.slice(-MAX_LOG_EXCERPT_CHARS)}`
+      : rawLogs;
 
   return (
     <section>
@@ -165,11 +266,17 @@ export function DeploymentDetailPage() {
             disabled={!canTrigger || triggering}
             title={
               canTrigger
-                ? "Trigger parameterized Jenkins pipeline"
-                : "Requires both Jenkins and target provider to be configured"
+                ? "Build and deploy the submitted repository automatically (no manual Jenkins approval prompt)"
+                : isVboxPrivate
+                  ? "Available when deployment is in pending state and Ubuntu-Dev is configured"
+                  : "Requires both Jenkins and target provider to be configured"
             }
           >
-            {triggering ? "Triggering..." : "Trigger Jenkins Build"}
+            {triggering
+              ? "Starting..."
+              : isVboxPrivate
+                ? "Build & Deploy"
+                : "Build & Deploy (Jenkins)"}
           </button>
           <Link
             to={`/firewall?deployment=${deployment.id}`}
@@ -180,21 +287,89 @@ export function DeploymentDetailPage() {
           <button
             type="button"
             className="btn btn-danger"
-            disabled={!canTrigger}
+            disabled={!canDestroy}
             onClick={() => {
               setShowDestroyConfirm((prev) => !prev);
               setDestroyChecked(false);
             }}
             title={
-              canTrigger
+              canDestroy
                 ? "Open destroy confirmation panel"
-                : "Requires Jenkins and target provider to be configured"
+                : "Requires target provider to be configured"
             }
           >
             Destroy
           </button>
         </div>
       </header>
+
+      {deployment.resource_endpoint && (
+        <div className="card" style={{ borderColor: "var(--accent, #2563eb)" }}>
+          <div
+            className="actions-row"
+            style={{ justifyContent: "space-between", alignItems: "center", flexWrap: "wrap" }}
+          >
+            <div>
+              <h3 style={{ margin: "0 0 0.25rem 0" }}>Live Deployed App</h3>
+              <div className="actions-row" style={{ gap: "0.5rem", flexWrap: "wrap" }}>
+                <a
+                  href={deployment.resource_endpoint}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="mono"
+                  style={{ fontSize: "1rem", fontWeight: 600 }}
+                >
+                  {deployment.resource_endpoint}
+                </a>
+                {detectedStack && (
+                  <span className="badge badge-ok">{detectedStack}</span>
+                )}
+                {assignedHostPort !== null && (
+                  <span className="badge badge-info">port {assignedHostPort}</span>
+                )}
+              </div>
+            </div>
+            <a
+              href={deployment.resource_endpoint}
+              target="_blank"
+              rel="noreferrer"
+              className="btn btn-primary"
+            >
+              Open Live App ↗
+            </a>
+          </div>
+        </div>
+      )}
+
+      {isVboxPrivate && deployment.status === "pending" && (
+        <div className="card">
+          <div className="field" style={{ marginBottom: 0 }}>
+            <label htmlFor="detail-github-token">
+              Private Repo Access — Optional GitHub Token (sent once, never saved)
+            </label>
+            <input
+              id="detail-github-token"
+              type="password"
+              autoComplete="off"
+              value={githubToken}
+              onChange={(e) => setGithubToken(e.target.value)}
+              placeholder={
+                providers?.github_token_configured
+                  ? "Server GITHUB_TOKEN env var is set (leave blank to reuse)"
+                  : "Leave blank for public repos, or paste ghp_... / fine-grained PAT for private repos"
+              }
+            />
+          </div>
+        </div>
+      )}
+
+      {jenkinsAuthMissing && (
+        <div className="banner banner-warn">
+          <strong>Jenkins API token missing in backend process:</strong>{" "}
+          {providers?.jenkins.reason ??
+            "Restart the backend in a shell where JENKINS_API_TOKEN is set before triggering builds."}
+        </div>
+      )}
 
       {actionMessage && <div className="banner banner-info">{actionMessage}</div>}
       {actionError && <div className="banner banner-err">{actionError}</div>}
@@ -246,6 +421,68 @@ export function DeploymentDetailPage() {
           </div>
         </div>
       )}
+
+      <div className="card">
+        <h3>Pipeline Stages</h3>
+        <div className="actions-row" style={{ flexWrap: "wrap", gap: "0.45rem" }}>
+          {STAGE_ORDER.map((stage, idx) => {
+            const isFailed = deployment.status === "failed";
+            const isCurrent = deployment.status === stage;
+            const isDone =
+              !isFailed &&
+              currentStageIdx >= 0 &&
+              (idx < currentStageIdx || deployment.status === "succeeded");
+            const badgeCls = isFailed
+              ? "badge badge-neutral"
+              : isDone
+                ? "badge badge-ok"
+                : isCurrent
+                  ? "badge badge-warn"
+                  : "badge badge-neutral";
+            return (
+              <span key={stage} className={badgeCls}>
+                {isDone ? "✓ " : isCurrent ? "● " : ""}
+                {stage}
+              </span>
+            );
+          })}
+          {deployment.status === "failed" && (
+            <span className="badge badge-err">✕ failed</span>
+          )}
+        </div>
+      </div>
+
+      <div className="card">
+        <div className="actions-row" style={{ justifyContent: "space-between", marginBottom: "0.5rem" }}>
+          <h3 style={{ margin: 0 }}>Application Health Check</h3>
+          <button
+            type="button"
+            className="btn btn-sm"
+            disabled={checkingHealth}
+            onClick={() => void handleHealthCheck()}
+          >
+            {checkingHealth ? "Checking..." : "Run Health Check"}
+          </button>
+        </div>
+        {!healthCheck ? (
+          <p className="muted" style={{ marginBottom: 0 }}>
+            Click <strong>Run Health Check</strong> to probe this deployment&apos;s{" "}
+            <code className="mono">/health</code> endpoint safely from the backend.
+          </p>
+        ) : (
+          <div className={healthCheck.reachable ? "banner banner-info" : "banner banner-warn"} style={{ marginBottom: 0 }}>
+            <strong>{healthCheck.reachable ? "Healthy:" : "Unreachable:"}</strong>{" "}
+            {healthCheck.message}
+            {healthCheck.body !== null && healthCheck.body !== undefined && (
+              <pre className="code-box" style={{ marginTop: "0.5rem" }}>
+                {typeof healthCheck.body === "string"
+                  ? healthCheck.body
+                  : JSON.stringify(healthCheck.body, null, 2)}
+              </pre>
+            )}
+          </div>
+        )}
+      </div>
 
       <div className="card">
         <h3>Deployment Metadata</h3>
@@ -405,9 +642,9 @@ export function DeploymentDetailPage() {
       )}
 
       <div className="card">
-        <h3>Pipeline Logs</h3>
+        <h3>Pipeline Logs (Safe Excerpt)</h3>
         <p className="muted">{logs?.message ?? "No logs available."}</p>
-        {logs?.logs && <pre className="code-box">{logs.logs}</pre>}
+        {logExcerpt && <pre className="code-box">{logExcerpt}</pre>}
       </div>
 
       <div className="card">

@@ -16,8 +16,9 @@ pipeline {
         choice(name: 'APPLICATION_EXPOSURE', choices: ['internal', 'public'], description: 'Network exposure mode')
         string(name: 'SOURCE_REPOSITORY', defaultValue: '', description: 'Git repository URL to build')
         string(name: 'SOURCE_REF', defaultValue: 'main', description: 'Git branch, tag, or commit SHA')
-        string(name: 'DOCKER_IMAGE', defaultValue: 'sample-app', description: 'Image repository name (tagged with short git SHA)')
-        booleanParam(name: 'APPROVAL_REQUIRED', defaultValue: true, description: 'Pause for manual approval before terraform apply')
+        string(name: 'DOCKER_IMAGE', defaultValue: 'user-app', description: 'Image repository name (tagged with short git SHA)')
+        string(name: 'APP_PORT', defaultValue: '8080', description: 'Host port to expose the deployed application')
+        booleanParam(name: 'APPROVAL_REQUIRED', defaultValue: false, description: 'Pause for manual approval before terraform apply (defaults to false — builds and deploys automatically)')
         booleanParam(name: 'DESTROY_MODE', defaultValue: false, description: 'Run terraform destroy instead of apply (requires separate confirmation)')
         string(name: 'PRIVATE_VM_NAME', defaultValue: '', description: 'Private target VM name (private target)')
         string(name: 'AWS_REGION', defaultValue: 'us-east-1', description: 'AWS region (aws target)')
@@ -33,7 +34,9 @@ pipeline {
         TF_DIR = "infrastructure/terraform/${params.DEPLOYMENT_TARGET}"
         TF_STATE_PATH = "${env.JENKINS_HOME}/cda-tfstate/${params.DEPLOYMENT_TARGET}-${params.DEPLOYMENT_ID}.tfstate"
         TF_PLAN_PATH = "${env.JENKINS_HOME}/cda-tfstate/${params.DEPLOYMENT_ID}.tfplan"
-        APP_PORT = '8080'
+        APP_PORT = "${params.APP_PORT?.trim() ? params.APP_PORT.trim() : '8080'}"
+        APP_ID = "app-${params.DEPLOYMENT_ID ? params.DEPLOYMENT_ID.replaceAll(/[^a-zA-Z0-9]/, '').toLowerCase().take(8) : 'demo'}"
+        USER_REPO_DIR = "${env.WORKSPACE}/.cda-user-repo"
         ANSIBLE_PLAYBOOK = "${params.DEPLOYMENT_TARGET == 'aws' ? 'infrastructure/ansible/playbooks/aws-deploy-and-firewall.yml' : 'infrastructure/ansible/playbooks/deploy-and-firewall.yml'}"
     }
 
@@ -64,41 +67,86 @@ pipeline {
                 script {
                     env.SHORT_SHA = sh(script: 'git rev-parse --short HEAD', returnStdout: true).trim()
                     env.IMAGE_TAG = "${params.DOCKER_IMAGE}:${env.SHORT_SHA}"
-                    echo "Using image tag: ${env.IMAGE_TAG}"
+                    echo "Platform checkout SHA: ${env.SHORT_SHA}"
                 }
             }
         }
 
-        stage('Test Sample App') {
+        stage('Clone Target Repository') {
             when {
                 expression { return !params.DESTROY_MODE }
             }
             steps {
-                sh '''
-                    set -eu
-                    if command -v python3 >/dev/null 2>&1; then
-                        python3 -m venv .venv-ci
-                        .venv-ci/bin/pip install -q -r sample-app/requirements-dev.txt
-                        .venv-ci/bin/pytest sample-app/tests -v
-                        rm -rf .venv-ci
-                    else
-                        echo "python3 not installed in agent; skipping local pytest stage."
-                    fi
-                '''
+                script {
+                    def repoUrl = params.SOURCE_REPOSITORY.trim()
+                    def repoRef = params.SOURCE_REF?.trim() ? params.SOURCE_REF.trim() : 'main'
+                    if (!(repoUrl ==~ /^https?:\/\/\S+$/) && !(repoUrl ==~ /^git@\S+:\S+$/)) {
+                        error "Invalid SOURCE_REPOSITORY URL: ${repoUrl}"
+                    }
+                    reportStatus('planning', "Cloning target repository ${repoUrl}@${repoRef}.")
+                    sh 'rm -rf "${USER_REPO_DIR}"'
+                    // Optional Jenkins Secret Text credential 'github-token' enables private GitHub repos
+                    // without ever placing tokens in build parameters or console logs.
+                    def usedToken = false
+                    try {
+                        withCredentials([string(credentialsId: 'github-token', variable: 'GH_TOKEN')]) {
+                            usedToken = true
+                            withEnv(["TARGET_REPO_URL=${repoUrl}", "TARGET_REPO_REF=${repoRef}"]) {
+                                sh '''
+                                    set -eu
+                                    export GIT_TERMINAL_PROMPT=0
+                                    BASIC_AUTH="$(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 | tr -d '\\n')"
+                                    export GIT_CONFIG_COUNT=1
+                                    export GIT_CONFIG_KEY_0="http.extraHeader"
+                                    export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${BASIC_AUTH}"
+                                    git clone --depth 1 --branch "${TARGET_REPO_REF}" "${TARGET_REPO_URL}" "${USER_REPO_DIR}" || (
+                                        rm -rf "${USER_REPO_DIR}"
+                                        git clone "${TARGET_REPO_URL}" "${USER_REPO_DIR}"
+                                        git -C "${USER_REPO_DIR}" checkout "${TARGET_REPO_REF}"
+                                    )
+                                    rm -rf "${USER_REPO_DIR}/.git"
+                                '''
+                            }
+                        }
+                    } catch (org.jenkinsci.plugins.credentialsbinding.impl.CredentialNotFoundException ignored) {
+                        if (!usedToken) {
+                            withEnv(["TARGET_REPO_URL=${repoUrl}", "TARGET_REPO_REF=${repoRef}"]) {
+                                sh '''
+                                    set -eu
+                                    export GIT_TERMINAL_PROMPT=0
+                                    git clone --depth 1 --branch "${TARGET_REPO_REF}" "${TARGET_REPO_URL}" "${USER_REPO_DIR}" || (
+                                        rm -rf "${USER_REPO_DIR}"
+                                        git clone "${TARGET_REPO_URL}" "${USER_REPO_DIR}"
+                                        git -C "${USER_REPO_DIR}" checkout "${TARGET_REPO_REF}"
+                                    )
+                                    rm -rf "${USER_REPO_DIR}/.git"
+                                '''
+                            }
+                        }
+                    }
+                    sh 'ls -la "${USER_REPO_DIR}" | head -n 40'
+                }
             }
         }
 
-        stage('Build Docker Image') {
+        stage('Inspect Target Repo') {
             when {
                 expression { return !params.DESTROY_MODE }
             }
             steps {
                 sh '''
                     set -eu
-                    if command -v docker >/dev/null 2>&1; then
-                        docker build --build-arg BUILD_SHA="${SHORT_SHA}" -t "${IMAGE_TAG}" sample-app/
+                    echo "Checking submitted repository layout (no hardcoded sample-app build):"
+                    if [ -f "${USER_REPO_DIR}/docker-compose.yml" ] || [ -f "${USER_REPO_DIR}/docker-compose.yaml" ]; then
+                        echo "Detected: docker-compose"
+                    elif [ -f "${USER_REPO_DIR}/Dockerfile" ] || [ -f "${USER_REPO_DIR}/dockerfile" ]; then
+                        echo "Detected: Dockerfile"
+                    elif [ -f "${USER_REPO_DIR}/package.json" ]; then
+                        echo "Detected: Node.js / SPA (package.json)"
+                    elif [ -f "${USER_REPO_DIR}/requirements.txt" ] || [ -f "${USER_REPO_DIR}/pyproject.toml" ] || [ -f "${USER_REPO_DIR}/app.py" ] || [ -f "${USER_REPO_DIR}/main.py" ]; then
+                        echo "Detected: Python"
                     else
-                        echo "docker CLI not available inside this Jenkins agent; skipping image build."
+                        echo "Detected: checking subdirectories (full-stack or static HTML) on target host"
                     fi
                 '''
             }
@@ -216,30 +264,32 @@ pipeline {
             }
             steps {
                 script {
-                    reportStatus('configuring', "Ansible host configuration and host firewall stage (${env.ANSIBLE_PLAYBOOK}).")
+                    reportStatus('configuring', "Deploying submitted repository on target host (${env.ANSIBLE_PLAYBOOK}).")
                     if (params.DEPLOYMENT_TARGET == 'aws' && env.AWS_PUBLIC_IP?.trim()) {
                         withCredentials([sshUserPrivateKey(credentialsId: 'aws-ec2-ssh-key', keyFileVariable: 'EC2_SSH_KEY', usernameVariable: 'EC2_SSH_USER')]) {
                             sh '''
                                 set -eu
                                 if command -v ansible-playbook >/dev/null 2>&1; then
                                     mkdir -p "${JENKINS_HOME}/cda-tfstate"
+                                    TARBALL="${JENKINS_HOME}/cda-tfstate/repo-${DEPLOYMENT_ID}.tar.gz"
+                                    tar -czf "${TARBALL}" -C "${USER_REPO_DIR}" .
                                     printf "[aws_vms]\\n%s ansible_user=%s ansible_ssh_private_key_file=%s ansible_ssh_common_args='-o StrictHostKeyChecking=accept-new'\\n" \
                                       "${AWS_PUBLIC_IP}" "${EC2_SSH_USER}" "${EC2_SSH_KEY}" > "${JENKINS_HOME}/cda-tfstate/inventory-${DEPLOYMENT_ID}.ini"
                                     ansible-playbook -i "${JENKINS_HOME}/cda-tfstate/inventory-${DEPLOYMENT_ID}.ini" "${ANSIBLE_PLAYBOOK}" \
-                                      -e "app_image=${IMAGE_TAG}" \
+                                      -e "app_id=${APP_ID}" \
                                       -e "app_port=${APP_PORT}" \
                                       -e "application_exposure=${APPLICATION_EXPOSURE}" \
                                       -e "ssh_admin_cidr=${SSH_ADMIN_CIDR}" \
-                                      -e "build_on_host=true" \
-                                      -e "build_sha=${SHORT_SHA}" \
-                                      -e "sample_app_src=${WORKSPACE}/sample-app"
+                                      -e "repo_archive_path=${TARBALL}" \
+                                      -e "deploy_script_path=${WORKSPACE}/infrastructure/scripts/deploy_repo.py"
+                                    rm -f "${TARBALL}"
                                 else
                                     echo "ansible-playbook is not installed inside this Jenkins agent; skipping automatic Ansible run."
                                 fi
                             '''
                         }
                     } else {
-                        echo "Playbook path: ${env.ANSIBLE_PLAYBOOK}"
+                        echo "Private target deployment runs via Ubuntu-Dev VirtualBox SSH deployer (Playbook: ${env.ANSIBLE_PLAYBOOK})."
                     }
                 }
             }
@@ -251,24 +301,26 @@ pipeline {
             }
             steps {
                 script {
-                    reportStatus('health_checking', 'Running HTTP /health check against deployed app.')
+                    reportStatus('health_checking', 'Running HTTP readiness check (/health, /api/health, /, /docs) against deployed app.')
                     if (params.DEPLOYMENT_TARGET == 'aws' && env.AWS_PUBLIC_IP?.trim()) {
                         sh '''
                             set -eu
-                            URL="http://${AWS_PUBLIC_IP}:${APP_PORT}/health"
+                            BASE="http://${AWS_PUBLIC_IP}:${APP_PORT}"
                             for i in $(seq 1 12); do
-                                if curl -sf --max-time 5 "$URL"; then
-                                    echo ""
-                                    echo "Health check passed: $URL"
-                                    exit 0
-                                fi
+                                for p in /health /api/health / /docs; do
+                                    CODE="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "${BASE}${p}" || echo 000)"
+                                    if [ "${CODE}" -ge 200 ] 2>/dev/null && [ "${CODE}" -lt 400 ] 2>/dev/null; then
+                                        echo "Health check passed: ${BASE}${p} (HTTP ${CODE})"
+                                        exit 0
+                                    fi
+                                done
                                 sleep 5
                             done
-                            echo "Health check failed after retries: $URL"
+                            echo "Health check failed after retries: ${BASE}"
                             exit 1
                         '''
                     } else {
-                        echo 'Health check executes against the real VM/EC2 endpoint once provisioned.'
+                        echo 'Private target health check is executed directly against the forwarded localhost URL.'
                     }
                 }
             }

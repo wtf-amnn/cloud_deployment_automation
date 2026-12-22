@@ -18,13 +18,14 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app import __version__
 from app.api import connections, deployments, firewall, lambda_routes, providers
-from app.core.config import get_allowed_origins
+from app.core.config import get_allowed_origins, load_local_env
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8000
 
 
 def create_app() -> FastAPI:
+    load_local_env()
     application = FastAPI(
         title="Cloud Deployment Automation Platform API",
         version=__version__,
